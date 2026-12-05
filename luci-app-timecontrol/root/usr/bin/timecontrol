@@ -23,31 +23,95 @@ config_n_get() {
     echo "${ret:=$4}"
 }
 
-convert_timeToUTC() {
-    local input_time="$1"
-    local current_time=$(date +%Y-%m-%d)
-    #local system_timezone=$(config_n_get "system" "@system[-1]" "timezone" "UTC")
-    #local timestamp=$(TZ=$system_timezone date -d "$current_time $input_time" +%s 2>/dev/null)
-    local timestamp=$(date -d "$current_time $input_time" +%s 2>/dev/null)
-    local utc_time=$(TZ=UTC date -d @$timestamp +%H:%M:%S)
-    echo $utc_time
+get_tz_offset_seconds() {
+    local tz_offset
+    tz_offset=$(date +%z 2>/dev/null)
+    awk -v z="$tz_offset" 'BEGIN {
+        if (z ~ /^[+-][0-9]{4}$/) {
+            sign = (substr(z, 1, 1) == "-") ? -1 : 1
+            hh = substr(z, 2, 2) + 0
+            mm = substr(z, 4, 2) + 0
+            print sign * (hh * 3600 + mm * 60)
+        } else {
+            print 0
+        }
+    }'
 }
 
-get_UTC_timerange() {
-    start_time=$(echo "$1" | awk -F '-' '{print $1}')
-    end_time=$(echo "$1" | awk -F '-' '{print $2}')
-    start_utctime=$(convert_timeToUTC "$start_time")
-    end_utctime=$(convert_timeToUTC "$end_time")
-    
-    if [ "$(date -d "$end_utctime" +%s)" -lt "$(date -d "$start_utctime" +%s)" ]; then
-        if [ "$end_utctime" == "00:00:00" ]; then
-            echo \"${start_utctime}\"-\"23:59:59\"
-        else
-            echo \"${start_utctime}\"-\"23:59:59\",\"00:00:00\"-\"${end_utctime}\"
-        fi
-    else
-        echo \"${start_utctime}\"-\"${end_utctime}\"
-    fi
+shift_weekdays() {
+    local days="$1"
+    local shift="$2"
+    awk -v d="$days" -v s="$shift" 'BEGIN {
+        names[0] = "Sunday"; names[1] = "Monday"; names[2] = "Tuesday"
+        names[3] = "Wednesday"; names[4] = "Thursday"; names[5] = "Friday"
+        names[6] = "Saturday"
+        for (i = 0; i < 7; i++) idx[names[i]] = i
+        n = split(d, arr, ",")
+        out = ""
+        for (i = 1; i <= n; i++) {
+            if (arr[i] in idx) {
+                ni = (idx[arr[i]] + s + 7) % 7
+                if (!seen[ni]++) {
+                    out = (out == "" ? names[ni] : out "," names[ni])
+                }
+            }
+        }
+        print out
+    }'
+}
+
+split_timeranges_to_utc() {
+    local timerangelist="$1"
+    local offset_sec="$2"
+    awk -v ranges="$timerangelist" -v off="$offset_sec" '
+    function to_sec(t,   a) {
+        split(t, a, ":")
+        return (a[1] + 0) * 3600 + (a[2] + 0) * 60 + (a[3] + 0)
+    }
+    function fmt_sec(s,   h, m, sec) {
+        h = int(s / 3600)
+        m = int((s % 3600) / 60)
+        sec = s % 60
+        return sprintf("\"%02d:%02d:%02d\"", h, m, sec)
+    }
+    function append_range(cur, s, e,   seg) {
+        seg = fmt_sec(s) "-" fmt_sec(e)
+        return (cur == "" ? seg : cur "," seg)
+    }
+    BEGIN {
+        n = split(ranges, arr, /[ \t]+/)
+        prev = ""; same = ""; nextd = ""
+        for (i = 1; i <= n; i++) {
+            if (arr[i] == "") continue
+            split(arr[i], parts, "-")
+            if (parts[1] == "" || parts[2] == "") continue
+            u_start = to_sec(parts[1]) - off
+            u_end = to_sec(parts[2]) - off
+
+            if (u_start < 0) {
+                p_start = u_start + 86400
+                p_end = (u_end < 0 ? u_end : -1) + 86400
+                prev = append_range(prev, p_start, p_end)
+            }
+            if (u_end >= 0 && u_start <= 86399) {
+                if (!(u_start < 0 && u_end == 0)) {
+                    s_start = (u_start > 0 ? u_start : 0)
+                    s_end = (u_end < 86399 ? u_end : 86399)
+                    same = append_range(same, s_start, s_end)
+                }
+            }
+            if (u_end >= 86400) {
+                if (!(u_start < 86400 && u_end == 86400)) {
+                    n_start = (u_start >= 86400 ? u_start : 86400) - 86400
+                    n_end = u_end - 86400
+                    nextd = append_range(nextd, n_start, n_end)
+                }
+            }
+        }
+        if (prev != "") print "-1|" prev
+        if (same != "") print "0|" same
+        if (nextd != "") print "1|" nextd
+    }'
 }
 
 load_config() {
@@ -142,24 +206,6 @@ set_Rules() {
             ether_saddr_param="ether saddr $match_param { ${macaddr} } "
         fi
         
-        local meta_hour_param
-        if [ -n "$timerangelist" ]; then
-            local utc_timeranges
-            for timerange in $timerangelist; do
-                if [ -z "$utc_timeranges" ]; then
-                    utc_timeranges="$(get_UTC_timerange "$timerange")"
-                else
-                    utc_timeranges="${utc_timeranges},$(get_UTC_timerange "$timerange")"
-                fi
-            done
-            meta_hour_param="meta hour { ${utc_timeranges} } "
-        fi
-        
-        local meta_day_param
-        if [ -n "$days" ]; then
-            meta_day_param="meta day { ${days} } "
-        fi
-        
         local iifname_param
         if [ -n "$interfacelist" ]; then
             local interface=\"$(echo $interfacelist | sed 's/ /","/g')\"
@@ -173,8 +219,42 @@ set_Rules() {
             target="drop"
         fi
         
-        TZ=UTC nft "add rule inet fw4 timecontrol_forward ${ether_saddr_param} ${meta_hour_param} ${meta_day_param} ${iifname_param} counter ${target} comment \"!fw4: Time control\""
-        TZ=UTC nft "add rule inet fw4 timecontrol_dstnat ${ether_saddr_param} ${meta_hour_param} ${meta_day_param} ${iifname_param} counter accept comment \"!fw4: Time control\""
+        local offset_sec=$(get_tz_offset_seconds)
+        if [ -z "$days" ]; then
+            local meta_hour_param=""
+            if [ -n "$timerangelist" ]; then
+                local utc_timeranges=""
+                local line seg
+                for line in $(split_timeranges_to_utc "$timerangelist" "$offset_sec"); do
+                    seg="${line#*|}"
+                    if [ -z "$utc_timeranges" ]; then
+                        utc_timeranges="$seg"
+                    else
+                        utc_timeranges="${utc_timeranges},${seg}"
+                    fi
+                done
+                [ -n "$utc_timeranges" ] && meta_hour_param="meta hour { ${utc_timeranges} } "
+            fi
+            TZ=UTC nft "add rule inet fw4 timecontrol_forward ${ether_saddr_param} ${meta_hour_param} ${iifname_param} counter ${target} comment \"!fw4: Time control\""
+            TZ=UTC nft "add rule inet fw4 timecontrol_dstnat ${ether_saddr_param} ${meta_hour_param} ${iifname_param} counter accept comment \"!fw4: Time control\""
+        elif [ -z "$timerangelist" ] && [ "$offset_sec" -eq 0 ]; then
+            local meta_day_param="meta day { ${days} } "
+            TZ=UTC nft "add rule inet fw4 timecontrol_forward ${ether_saddr_param} ${meta_day_param} ${iifname_param} counter ${target} comment \"!fw4: Time control\""
+            TZ=UTC nft "add rule inet fw4 timecontrol_dstnat ${ether_saddr_param} ${meta_day_param} ${iifname_param} counter accept comment \"!fw4: Time control\""
+        else
+            local effective_timerangelist="$timerangelist"
+            [ -z "$effective_timerangelist" ] && effective_timerangelist="00:00:00-23:59:59"
+            local line shift seg shifted_days meta_hour_param meta_day_param
+            for line in $(split_timeranges_to_utc "$effective_timerangelist" "$offset_sec"); do
+                shift="${line%%|*}"
+                seg="${line#*|}"
+                shifted_days=$(shift_weekdays "$days" "$shift")
+                meta_hour_param="meta hour { ${seg} } "
+                meta_day_param="meta day { ${shifted_days} } "
+                TZ=UTC nft "add rule inet fw4 timecontrol_forward ${ether_saddr_param} ${meta_hour_param} ${meta_day_param} ${iifname_param} counter ${target} comment \"!fw4: Time control\""
+                TZ=UTC nft "add rule inet fw4 timecontrol_dstnat ${ether_saddr_param} ${meta_hour_param} ${meta_day_param} ${iifname_param} counter accept comment \"!fw4: Time control\""
+            done
+        fi
     fi
     
     local log_MAC="MAC: AllClients;"
