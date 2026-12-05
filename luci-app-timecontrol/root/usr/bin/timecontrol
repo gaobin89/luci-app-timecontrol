@@ -6,6 +6,7 @@ TIMECONTROL_ENABLE=0
 TIMECONTROL_TYPE=0
 TIMECONTROL_STRONG=0
 TIMECONTROL_Action=1
+TIMECONTROL_DEBUG=0
 IsUpdate=0
 FW4=$(command -v fw4 2>/dev/null)
 FW3_IP6=$(command -v ip6tables 2>/dev/null)
@@ -13,40 +14,83 @@ PIDFILE="/var/run/timecontrol.pid"
 SLEEPTIME=60
 RulesMACAddrList=""
 
+log_tc() {
+    local prio="$1"
+    local msg="$2"
+    if [ "$prio" = "debug" ] && [ "${TIMECONTROL_DEBUG:-0}" -ne 1 ]; then
+        return 0
+    fi
+    logger -t timecontrol "$msg"
+}
+
 iptables_w() {
     iptables -w 1 "$@" >/dev/null 2>&1
     [ -n "$FW3_IP6" ] && ip6tables -w 1 "$@" >/dev/null 2>&1
 }
 
 config_n_get() {
-    local ret=$(uci -q get "${1}.${2}.${3}")
+    local ret
+    ret=$(uci -q get "${1}.${2}.${3}")
     echo "${ret:=$4}"
+}
+
+trim_ws() {
+    echo "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+split_fw3_timerange() {
+    # 拆分为不会跨午夜的起止时间对，避免 iptables --timestart / --timestop 跨日语义歧义
+    local tr="$1"
+    local start_t end_t
+    start_t=$(echo "$tr" | awk -F '-' '{print $1}')
+    end_t=$(echo "$tr" | awk -F '-' '{print $2}')
+    [ -z "$start_t" ] || [ -z "$end_t" ] && return 0
+
+    if [ "$end_t" = "00:00:00" ]; then
+        printf '%s|%s\n' "$start_t" "23:59:59"
+        return 0
+    fi
+
+    local s_sec e_sec
+    s_sec=$(date -d "1970-01-01 $start_t" +%s 2>/dev/null)
+    e_sec=$(date -d "1970-01-01 $end_t" +%s 2>/dev/null)
+    if [ -n "$s_sec" ] && [ -n "$e_sec" ] && [ "$e_sec" -lt "$s_sec" ]; then
+        printf '%s|%s\n' "$start_t" "23:59:59"
+        printf '%s|%s\n' "00:00:00" "$end_t"
+    else
+        printf '%s|%s\n' "$start_t" "$end_t"
+    fi
 }
 
 convert_timeToUTC() {
     local input_time="$1"
-    local current_time=$(date +%Y-%m-%d)
-    #local system_timezone=$(config_n_get "system" "@system[-1]" "timezone" "UTC")
-    #local timestamp=$(TZ=$system_timezone date -d "$current_time $input_time" +%s 2>/dev/null)
-    local timestamp=$(date -d "$current_time $input_time" +%s 2>/dev/null)
-    local utc_time=$(TZ=UTC date -d @$timestamp +%H:%M:%S)
-    echo $utc_time
+    local current_time
+    current_time=$(date +%Y-%m-%d)
+    local timestamp utc_time
+    timestamp=$(date -d "$current_time $input_time" +%s 2>/dev/null)
+    [ -z "$timestamp" ] && return 1
+    utc_time=$(TZ=UTC date -d @"$timestamp" +%H:%M:%S)
+    echo "$utc_time"
 }
 
 get_UTC_timerange() {
+    local start_time end_time start_utctime end_utctime s_sec e_sec
     start_time=$(echo "$1" | awk -F '-' '{print $1}')
     end_time=$(echo "$1" | awk -F '-' '{print $2}')
-    start_utctime=$(convert_timeToUTC "$start_time")
-    end_utctime=$(convert_timeToUTC "$end_time")
-    
-    if [ "$(date -d "$end_utctime" +%s)" -lt "$(date -d "$start_utctime" +%s)" ]; then
-        if [ "$end_utctime" == "00:00:00" ]; then
-            echo \"${start_utctime}\"-\"23:59:59\"
+    start_utctime=$(convert_timeToUTC "$start_time") || return 1
+    end_utctime=$(convert_timeToUTC "$end_time") || return 1
+
+    s_sec=$(date -d "1970-01-01 $start_utctime" +%s 2>/dev/null)
+    e_sec=$(date -d "1970-01-01 $end_utctime" +%s 2>/dev/null)
+
+    if [ -n "$s_sec" ] && [ -n "$e_sec" ] && [ "$e_sec" -lt "$s_sec" ]; then
+        if [ "$end_utctime" = "00:00:00" ]; then
+            printf '"%s"-"23:59:59"' "$start_utctime"
         else
-            echo \"${start_utctime}\"-\"23:59:59\",\"00:00:00\"-\"${end_utctime}\"
+            printf '"%s"-"23:59:59","00:00:00"-"%s"' "$start_utctime" "$end_utctime"
         fi
     else
-        echo \"${start_utctime}\"-\"${end_utctime}\"
+        printf '"%s"-"%s"' "$start_utctime" "$end_utctime"
     fi
 }
 
@@ -55,194 +99,199 @@ load_config() {
     TIMECONTROL_ENABLE=$(config_n_get "$CONF" "config" "enable" 0)
     TIMECONTROL_TYPE=$(config_n_get "$CONF" "config" "controlType" 0)
     TIMECONTROL_Action=$(config_n_get "$CONF" "config" "ruleAction" 0)
-    
-    if [ $TIMECONTROL_ENABLE -ne 1 ]; then
-        logger -t timecontrol "timecontrol is disabled, exiting."
+    TIMECONTROL_STRONG=$(config_n_get "$CONF" "config" "strong" 0)
+    TIMECONTROL_DEBUG=$(config_n_get "$CONF" "config" "debug" 0)
+
+    if [ "$TIMECONTROL_ENABLE" -ne 1 ]; then
+        log_tc info "timecontrol is disabled, exiting."
         exit 0
     fi
 }
 
 set_Rules() {
-    local macaddrlist=$1
-    local timerangelist=$2
-    local days=$3
-    local interfacelist=$4
-    local ipsetname=$5
-    local matchflag=$6 # 0: not match, 1: match
-    local id=$7
-    
+    local macaddrlist="$1"
+    local timerangelist="$2"
+    local days="$3"
+    local interfacelist="$4"
+    local ipsetname="$5"
+    local matchflag="$6" # 0: not match, 1: match
+    local id="$7"
+
     if [ -z "$FW4" ]; then
-        local ether_saddr_param
+        local ether_saddr_param=""
         if [ -n "$macaddrlist" ]; then
-            ipset create "$ipsetname" hash:mac
+            ipset create "$ipsetname" hash:mac -exist
+            local macaddr
             for macaddr in $macaddrlist; do
-                ipset add "$ipsetname" $macaddr
+                ipset add "$ipsetname" "$macaddr" -exist
             done
-            local match_param
-            if [ $matchflag -eq 0 ]; then
-                match_param="!"
-            fi
+            local match_param=""
+            [ "$matchflag" -eq 0 ] && match_param="!"
             ether_saddr_param="-m set $match_param --match-set $ipsetname src"
         fi
-        
-        local weekdays_param
-        if [ -n "$days" ]; then
-            weekdays_param="--weekdays "$days""
-        fi
-        
-        if [ -z "$timerangelist" ]; then
-            timerangelist="00:00:00-23:59:59"
-        fi
-        
+
+        local weekdays_param=""
+        [ -n "$days" ] && weekdays_param="--weekdays $days"
+
+        [ -z "$timerangelist" ] && timerangelist="00:00:00-23:59:59"
+
+        local timerange pair timeon timeoff time_param table chain target interface
         for timerange in $timerangelist; do
-            timeon=$(echo "$timerange" | awk -F '-' '{print $1}')
-            timeoff=$(echo "$timerange" | awk -F '-' '{print $2}')
-            
-            local time_param
-            if [ -n "$timeon" ] && [ -n "$timeoff" ]; then
-                time_param="--timestart $timeon --timestop $timeoff"
-            fi
-            
-            local chain target
-            for table in filter nat; do
-                case $table in
-                    filter)
-                        chain="timecontrol_forward"
-                        if [ $TIMECONTROL_Action -eq 1 ]; then
-                            target="reject"
-                        else
-                            target="DROP"
-                        fi
-                    ;;
-                    nat)
-                        chain="timecontrol_dstnat"
-                        target="ACCEPT"
-                    ;;
-                    *) ;;
-                esac
-                if [ -n "$interfacelist" ]; then
-                    for interface in $interfacelist; do
-                        iifname_param="-i ${interface}"
-                        iptables_w -t $table -A $chain $iifname_param $ether_saddr_param -m time --kerneltz $time_param $weekdays_param -j $target -m comment --comment "!fw3: Time control"
-                    done
-                else
-                    iptables_w -t $table -A $chain $ether_saddr_param -m time --kerneltz $time_param $weekdays_param -j $target -m comment --comment "!fw3: Time control"
+            for pair in $(split_fw3_timerange "$timerange"); do
+                timeon="${pair%%|*}"
+                timeoff="${pair##*|}"
+                time_param=""
+                if [ -n "$timeon" ] && [ -n "$timeoff" ]; then
+                    time_param="--timestart $timeon --timestop $timeoff"
                 fi
+
+                for table in filter nat; do
+                    case "$table" in
+                        filter)
+                            chain="timecontrol_forward"
+                            if [ "$TIMECONTROL_Action" -eq 1 ]; then
+                                target="reject"
+                            else
+                                target="DROP"
+                            fi
+                            ;;
+                        nat)
+                            chain="timecontrol_dstnat"
+                            target="ACCEPT"
+                            ;;
+                        *) continue ;;
+                    esac
+
+                    if [ -n "$interfacelist" ]; then
+                        for interface in $interfacelist; do
+                            iptables_w -t "$table" -A "$chain" -i "$interface" $ether_saddr_param -m time --kerneltz $time_param $weekdays_param -j "$target" -m comment --comment "!fw3: Time control"
+                        done
+                    else
+                        iptables_w -t "$table" -A "$chain" $ether_saddr_param -m time --kerneltz $time_param $weekdays_param -j "$target" -m comment --comment "!fw3: Time control"
+                    fi
+                done
             done
         done
-        
     else
-        local ether_saddr_param
+        local ether_saddr_param=""
         if [ -n "$macaddrlist" ]; then
-            macaddr=$(echo $macaddrlist | sed 's/ /,/g')
-            local match_param
-            if [ $matchflag -eq 0 ]; then
-                match_param="!="
-            fi
-            ether_saddr_param="ether saddr $match_param { ${macaddr} } "
+            local mac_csv match_param
+            mac_csv=$(echo "$macaddrlist" | tr -s '[:space:]' '\n' | grep -v '^$' | tr '\n' ',' | sed 's/,$//')
+            match_param="="
+            [ "$matchflag" -eq 0 ] && match_param="!="
+            [ -n "$mac_csv" ] && ether_saddr_param="ether saddr $match_param { $mac_csv } "
         fi
-        
-        local meta_hour_param
+
+        local meta_hour_param=""
         if [ -n "$timerangelist" ]; then
-            local utc_timeranges
+            local timerange utc_part utc_timeranges=""
             for timerange in $timerangelist; do
+                utc_part=$(get_UTC_timerange "$timerange") || continue
                 if [ -z "$utc_timeranges" ]; then
-                    utc_timeranges="$(get_UTC_timerange "$timerange")"
+                    utc_timeranges="$utc_part"
                 else
-                    utc_timeranges="${utc_timeranges},$(get_UTC_timerange "$timerange")"
+                    utc_timeranges="${utc_timeranges},${utc_part}"
                 fi
             done
-            meta_hour_param="meta hour { ${utc_timeranges} } "
+            [ -n "$utc_timeranges" ] && meta_hour_param="meta hour { ${utc_timeranges} } "
         fi
-        
-        local meta_day_param
-        if [ -n "$days" ]; then
-            meta_day_param="meta day { ${days} } "
-        fi
-        
-        local iifname_param
+
+        local meta_day_param=""
+        [ -n "$days" ] && meta_day_param="meta day { ${days} } "
+
+        local iifname_param=""
         if [ -n "$interfacelist" ]; then
-            local interface=\"$(echo $interfacelist | sed 's/ /","/g')\"
-            iifname_param="iifname { ${interface} } "
+            local iface_csv
+            iface_csv=$(echo "$interfacelist" | tr -s '[:space:]' '\n' | grep -v '^$' | awk '{printf "\"%s\",", $0}' | sed 's/,$//')
+            [ -n "$iface_csv" ] && iifname_param="iifname { ${iface_csv} } "
         fi
-        
+
         local target
-        if [ $TIMECONTROL_Action -eq 1 ]; then
+        if [ "$TIMECONTROL_Action" -eq 1 ]; then
             target="jump handle_reject"
         else
             target="drop"
         fi
-        
-        TZ=UTC nft "add rule inet fw4 timecontrol_forward ${ether_saddr_param} ${meta_hour_param} ${meta_day_param} ${iifname_param} counter ${target} comment \"!fw4: Time control\""
-        TZ=UTC nft "add rule inet fw4 timecontrol_dstnat ${ether_saddr_param} ${meta_hour_param} ${meta_day_param} ${iifname_param} counter accept comment \"!fw4: Time control\""
+
+        TZ=UTC nft "add rule inet fw4 timecontrol_forward ${ether_saddr_param}${meta_hour_param}${meta_day_param}${iifname_param}counter ${target} comment \"!fw4: Time control\"" 2>/dev/null
+        TZ=UTC nft "add rule inet fw4 timecontrol_dstnat ${ether_saddr_param}${meta_hour_param}${meta_day_param}${iifname_param}counter accept comment \"!fw4: Time control\"" 2>/dev/null
     fi
-    
-    local log_MAC="MAC: AllClients;"
+
+    local log_id log_mac log_time log_days log_iface
+    log_id=""
+    [ -n "$id" ] && log_id="ID: $id; "
+
     if [ -n "$macaddrlist" ]; then
-        log_MAC="MAC: $(echo $macaddrlist | sed 's/ /,/g'); "
+        log_mac="MAC: $(echo "$macaddrlist" | tr -s '[:space:]' ',' | sed 's/^,//;s/,$//'); "
+    else
+        log_mac="MAC: AllClients; "
     fi
-    
-    local log_timeranges="Time: AnyTime; "
+
     if [ -n "$timerangelist" ]; then
-        log_timeranges="Time: $(echo $timerangelist | sed 's/ /,/g'); "
+        log_time="Time: $(echo "$timerangelist" | tr -s '[:space:]' ',' | sed 's/^,//;s/,$//'); "
+    else
+        log_time="Time: AnyTime; "
     fi
-    
-    local log_weekdays="Weekdays: AnyDay; "
+
     if [ -n "$days" ]; then
-        log_weekdays="Weekdays: $(echo $days | sed 's/ /,/g'); "
+        log_days="Weekdays: $(echo "$days" | tr -s '[:space:]' ',' | sed 's/^,//;s/,$//'); "
+    else
+        log_days="Weekdays: AnyDay; "
     fi
-    
-    local log_interface="Interface: *"
+
     if [ -n "$interfacelist" ]; then
-        log_interface="Interface: $(echo $interfacelist | sed 's/ /,/g')"
+        log_iface="Interface: $(echo "$interfacelist" | tr -s '[:space:]' ',' | sed 's/^,//;s/,$//')"
+    else
+        log_iface="Interface: *"
     fi
-    
-    local log_id
-    if [ -n "$id" ]; then
-        log_id="ID: $id; "
-    fi
-    
-    logger -t timecontrol "added rule (${log_id}${log_MAC}${log_timeranges}${log_weekdays}${log_interface})"
+
+    log_tc info "added rule (${log_id}${log_mac}${log_time}${log_days}${log_iface})"
 }
 
 delete_conntrack() {
-    local macaddrlist=$1
-    local interfacelist=$2
-    local matchflag=$3 # 0: not match, 1: match
-    
-    if [ -n "$(command -v conntrack 2>/dev/null)" ]; then
-        local match_param
-        if [ $matchflag -eq 0 ]; then
-            match_param="-v"
-        fi
-        
-        mac_regex=$(echo ${macaddrlist} | sed 's/ /|/g')
-        interface_regex=$(echo ${interfacelist} | sed 's/ /|/g')
-        
-        ipaddr_list=$(ip neigh | grep -i -E "${mac_regex}" $match_param | grep -i -E "${interface_regex}" | awk '{print $1}')
-        for ipaddr in $ipaddr_list; do
-            conntrack -D --orig-src "$ipaddr" >/dev/null 2>&1
-        done
-        
-        if [ -n "$ipaddr_list" ]; then
-            logger -t timecontrol "deleted conntrack entries for IPs: $(echo $ipaddr_list | sed 's/ /,/g')"
-        fi
+    local macaddrlist="$1"
+    local interfacelist="$2"
+    local matchflag="$3" # 0: not match, 1: match
+
+    command -v conntrack >/dev/null 2>&1 || return 0
+    [ -z "$macaddrlist" ] && return 0
+
+    local match_opt=""
+    [ "$matchflag" -eq 0 ] && match_opt="-v"
+
+    local mac_regex iface_regex ipaddr_list ipaddr
+    mac_regex=$(echo "$macaddrlist" | tr -s '[:space:]' '\n' | grep -v '^$' | sed 's/[][\\.^$*+?(){}|]/\\&/g' | paste -sd '|' - 2>/dev/null)
+    [ -z "$mac_regex" ] && mac_regex=$(echo "$macaddrlist" | tr -s '[:space:]' '|' | sed 's/^|//;s/|$//')
+
+    ipaddr_list=$(ip neigh show 2>/dev/null | grep -v -E '(FAILED|INCOMPLETE)$' | grep -i -E $match_opt "(^|[^0-9a-fA-F:])(${mac_regex})([^0-9a-fA-F:]|$)")
+    if [ -n "$interfacelist" ]; then
+        iface_regex=$(echo "$interfacelist" | tr -s '[:space:]' '|' | sed 's/^|//;s/|$//')
+        [ -n "$iface_regex" ] && ipaddr_list=$(echo "$ipaddr_list" | grep -E "[[:space:]]dev[[:space:]](#{iface_regex})([[:space:]]|$)")
+    fi
+    ipaddr_list=$(echo "$ipaddr_list" | awk '{print $1}' | sort -u)
+
+    for ipaddr in $ipaddr_list; do
+        conntrack -D --orig-src "$ipaddr" >/dev/null 2>&1
+    done
+
+    if [ -n "$ipaddr_list" ]; then
+        log_tc debug "deleted conntrack entries for IPs: $(echo "$ipaddr_list" | tr '\n' ',' | sed 's/,$//')"
     fi
 }
 
 add_controlRules() {
-    local enable=$(config_n_get "$CONF" "$1" "enable" 0)
-    local macaddrlist=$(config_n_get "$CONF" "$1" "macaddrlist")
-    local timerangelist=$(config_n_get "$CONF" "$1" "timerangelist")
-    local weekdays=$(config_n_get "$CONF" "$1" "weekdays")
-    local temporaryControl=$(config_n_get "$CONF" "$1" "temporaryControl" 0)
-    local temporaryDuration=$(config_n_get "$CONF" "$1" "temporaryDuration" 0)
-    local interface=$(config_n_get "$CONF" "$1" "interface")
-    
-    if [ $enable -ne 1 ]; then
-        return 0
-    fi
-    
+    local sec="$1"
+    local enable macaddrlist timerangelist weekdays temporaryControl temporaryDuration interface
+    enable=$(config_n_get "$CONF" "$sec" "enable" 0)
+    macaddrlist=$(config_n_get "$CONF" "$sec" "macaddrlist")
+    timerangelist=$(config_n_get "$CONF" "$sec" "timerangelist")
+    weekdays=$(config_n_get "$CONF" "$sec" "weekdays")
+    temporaryControl=$(config_n_get "$CONF" "$sec" "temporaryControl" 0)
+    temporaryDuration=$(config_n_get "$CONF" "$sec" "temporaryDuration" 0)
+    interface=$(config_n_get "$CONF" "$sec" "interface")
+
+    [ "$enable" -ne 1 ] && return 0
+
     if [ -n "$macaddrlist" ]; then
         if [ -z "$RulesMACAddrList" ]; then
             RulesMACAddrList="$macaddrlist"
@@ -250,65 +299,67 @@ add_controlRules() {
             RulesMACAddrList="$RulesMACAddrList $macaddrlist"
         fi
     fi
-    
-    #temporary unblock
-    if [ $temporaryDuration -gt 0 ] && [ $temporaryControl -eq 0 ]; then
-        logger -t timecontrol "temporary unblock $temporaryDuration minutes (ID: $1)"
+
+    if [ "$temporaryDuration" -gt 0 ] && [ "$temporaryControl" -eq 0 ]; then
+        log_tc info "temporary unblock $temporaryDuration minutes (ID: $sec)"
         return 0
     fi
-    
-    weekdays=$(echo "$weekdays" | sed 's/ /,/g')
-    local days
+
+    weekdays=$(echo "$weekdays" | tr -s '[:space:]' ',' | sed 's/^,//;s/,$//')
+    local days=""
     if [ "$weekdays" != "Sunday,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday" ]; then
         days="$weekdays"
     fi
-    
-    #blacklist with no time and day limit
-    if [ $TIMECONTROL_TYPE -ne 0 ] && [ -z "$timerangelist" ] && [ -z "$days" ] && [ $temporaryDuration -eq 0 ]; then
+
+    if [ "$TIMECONTROL_TYPE" -ne 0 ] && [ -z "$timerangelist" ] && [ -z "$days" ] && [ "$temporaryDuration" -eq 0 ]; then
         return 0
     fi
-    
-    #temporary block
-    if [ $temporaryDuration -gt 0 ] && [ $temporaryControl -eq 1 ]; then
+
+    if [ "$temporaryDuration" -gt 0 ] && [ "$temporaryControl" -eq 1 ]; then
         days=""
         timerangelist="00:00:00-23:59:59"
-        logger -t timecontrol "temporary block $temporaryDuration minutes (ID: $1)"
+        log_tc info "temporary block $temporaryDuration minutes (ID: $sec)"
     fi
-    
-    set_Rules "$macaddrlist" "$timerangelist" "$days" "$interface" "${CONF}_maclist_$1" 1 "$1"
+
+    set_Rules "$macaddrlist" "$timerangelist" "$days" "$interface" "${CONF}_maclist_${sec}" 1 "$sec"
     delete_conntrack "$macaddrlist" "$interface" 1
 }
 
 add_rejectRule() {
-    local rejectInterface=$(config_n_get "$CONF" "config" "rejectInterface")
-    local timerangelist=$(config_n_get "$CONF" "config" "timerangelist")
-    local weekdays=$(config_n_get "$CONF" "config" "weekdays")
-    
+    local rejectInterface timerangelist weekdays
+    rejectInterface=$(config_n_get "$CONF" "config" "rejectInterface")
+    timerangelist=$(config_n_get "$CONF" "config" "timerangelist")
+    weekdays=$(config_n_get "$CONF" "config" "weekdays")
+
     if [ -n "$RulesMACAddrList" ]; then
-        RulesMACAddrList=$(echo $RulesMACAddrList | tr ' ' '\n' | awk '!a[$0]++' | tr '\n' ' ')
+        RulesMACAddrList=$(echo "$RulesMACAddrList" | tr -s '[:space:]' '\n' | grep -v '^$' | awk '!seen[$0]++' | tr '\n' ' ')
+        RulesMACAddrList=$(trim_ws "$RulesMACAddrList")
     fi
-    
-    weekdays=$(echo "$weekdays" | sed 's/ /,/g')
-    local days
+
+    weekdays=$(echo "$weekdays" | tr -s '[:space:]' ',' | sed 's/^,//;s/,$//')
+    local days=""
     if [ "$weekdays" != "Sunday,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday" ]; then
         days="$weekdays"
     fi
-    
+
     set_Rules "$RulesMACAddrList" "$timerangelist" "$days" "$rejectInterface" "${CONF}_maclist" 0
     delete_conntrack "$RulesMACAddrList" "$rejectInterface" 0
 }
 
 cleanup_ipset() {
-    nameList=$(ipset list -name | grep "${CONF}_maclist")
+    command -v ipset >/dev/null 2>&1 || return 0
+    local nameList name
+    nameList=$(ipset list -name 2>/dev/null | grep "^${CONF}_maclist")
     for name in $nameList; do
-        ipset destroy $name 2>/dev/null
+        ipset destroy "$name" 2>/dev/null
     done
 }
 
 Initialize() {
-    logger -t timecontrol ""$1"ing"
+    local action="$1"
+    log_tc info "${action}ing"
     load_config
-    
+
     if [ -z "$FW4" ]; then
         set_iptablesChains
         set_iptablesRules
@@ -317,19 +368,18 @@ Initialize() {
         set_nftablesChains
         set_nftablesRules
     fi
-    
+
     RulesMACAddrList=""
-    
     config_foreach add_controlRules rule
-    
+
     local controltype="blacklist"
-    if [ $TIMECONTROL_TYPE -ne 0 ]; then
+    if [ "$TIMECONTROL_TYPE" -ne 0 ]; then
         add_rejectRule
         controltype="whitelist"
     fi
-    
-    logger -t timecontrol "control type --> $controltype"
-    logger -t timecontrol ""$1"ed"
+
+    log_tc info "control type --> $controltype"
+    log_tc info "${action}ed"
 }
 
 set_nftablesChains() {
@@ -338,7 +388,7 @@ set_nftablesChains() {
     else
         nft add chain inet fw4 timecontrol_forward
     fi
-    
+
     if nft list chain inet fw4 timecontrol_dstnat >/dev/null 2>&1; then
         nft flush chain inet fw4 timecontrol_dstnat
     else
@@ -346,195 +396,202 @@ set_nftablesChains() {
     fi
 }
 
+nft_first_rule_line() {
+    local chain="$1"
+    nft list chain inet fw4 "$chain" 2>/dev/null | awk '
+        /^[[:space:]]*(table |chain |type |\})/ { next }
+        /^[[:space:]]*$/ { next }
+        { print; exit }
+    '
+}
+
 set_nftablesRules() {
-	TIMECONTROL_STRONG=$(config_n_get "$CONF" "config" "strong" 0)
-	local wan_raw="$(config_n_get "$CONF" "config" "wanInterface")"
-	local wan_norm="$(echo "$wan_raw" | tr -s ' ,\t' '\n' | grep -v '^$' | sort -u | tr '\n' ' ' | sed 's/ *$//')"
-	local wan_nft=""
-	local oifname_param=""
-	if [ -n "$wan_norm" ]; then
-		wan_nft=\"$(echo "$wan_norm" | sed 's/ /","/g')\"
-		oifname_param="oifname { ${wan_nft} } "
-	fi
+    TIMECONTROL_STRONG=$(config_n_get "$CONF" "config" "strong" 0)
+    TIMECONTROL_DEBUG=$(config_n_get "$CONF" "config" "debug" 0)
 
-	ip4_address=$(ip addr show br-lan 2>/dev/null | awk '/inet /{print $2}' | tr '\n' ',' | sed 's/,$//')
-	ip6_address=$(ip addr show br-lan 2>/dev/null | awk '/inet6 /{print $2}' | tr '\n' ',' | sed 's/,$//')
+    local wan_raw wan_norm wan_nft oifname_param
+    wan_raw=$(config_n_get "$CONF" "config" "wanInterface")
+    wan_norm=$(echo "$wan_raw" | tr -s ' ,\t' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
+    wan_norm=$(trim_ws "$wan_norm")
+    wan_nft=""
+    oifname_param=""
+    if [ -n "$wan_norm" ]; then
+        wan_nft=$(echo "$wan_norm" | tr ' ' '\n' | awk '{printf "\"%s\",", $0}' | sed 's/,$//')
+        [ -n "$wan_nft" ] && oifname_param="oifname { ${wan_nft} } "
+    fi
 
-	for chain in forward dstnat mangle_prerouting; do
-		local jumpChain ip4_daddr_param ip6_daddr_param chain_oif_param
-		chain_oif_param=""
-		case $chain in
-		forward)
-			jumpChain="timecontrol_forward"
-			chain_oif_param="$oifname_param"
-			;;
-		dstnat)
-			jumpChain="timecontrol_dstnat"
-			;;
-		mangle_prerouting)
-			jumpChain="timecontrol_forward"
-			[ -n "$ip4_address" ] && ip4_daddr_param="ip daddr != { $ip4_address ,255.255.255.255} "
-			[ -n "$ip6_address" ] && ip6_daddr_param="ip6 daddr != { $ip6_address } "
-			;;
-		*) ;;
-		esac
+    local ip4_list ip6_list ip4_set ip6_set
+    ip4_list=$(ip -4 addr show dev br-lan scope global 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | sort -u | paste -sd ',' - 2>/dev/null)
+    ip6_list=$(ip -6 addr show dev br-lan scope global 2>/dev/null | awk '/inet6 /{print $2}' | cut -d/ -f1 | sort -u | paste -sd ',' - 2>/dev/null)
+    ip4_set=""
+    ip6_set=""
+    [ -n "$ip4_list" ] && ip4_set="ip daddr != { ${ip4_list},255.255.255.255 } "
+    [ -n "$ip6_list" ] && ip6_set="ip6 daddr != { ${ip6_list} } "
 
-		# 提取链中第一条实际规则（跳过 table / chain / type 头部声明与空行），避免 sed -n '4p' 行号硬编码误判
-		local first_rule
-		first_rule=$(nft list chain inet fw4 "$chain" 2>/dev/null | awk '
-			/^[[:space:]]*(table |chain |type |\})/ { next }
-			/^[[:space:]]*$/ { next }
-			{ print; exit }
-		' | grep -E "$jumpChain")
+    local chain jumpChain first_line rule_count handles cur_rule cur_oif rule_handles
+    for chain in forward dstnat mangle_prerouting; do
+        jumpChain=""
+        case "$chain" in
+            forward)
+                jumpChain="timecontrol_forward"
+                ;;
+            dstnat)
+                jumpChain="timecontrol_dstnat"
+                ;;
+            mangle_prerouting)
+                jumpChain="timecontrol_forward"
+                ;;
+            *) continue ;;
+        esac
 
-		local rule_count
-		rule_count=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep -c "$jumpChain")
+        nft list chain inet fw4 "$chain" >/dev/null 2>&1 || continue
 
-		if [ -z "$first_rule" ]; then
-			handles=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | awk '{print $NF}')
-			delete_nftablesRules "$handles" "$chain"
-			if [ "$chain" = "mangle_prerouting" ]; then
-				[ "$TIMECONTROL_STRONG" -ne 1 ] && continue
-				[ -n "$ip4_daddr_param" ] && nft "insert rule inet fw4 $chain $ip4_daddr_param counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
-				[ -n "$ip6_daddr_param" ] && nft "insert rule inet fw4 $chain $ip6_daddr_param counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
-			else
-				nft "insert rule inet fw4 $chain $chain_oif_param counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
-			fi
-			logger -t timecontrol "set rule position to first (chain: $chain)"
-			[ "$TIMECONTROL_STRONG" -eq 1 ] && logger -t timecontrol "strong control --> enabled"
-		else
-			case $chain in
-			forward)
-				local cur_rule cur_oif=""
-				cur_rule=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | head -n1)
-				if echo "$cur_rule" | grep -q 'oifname'; then
-					cur_oif=$(echo "$cur_rule" | sed -E 's/.*oifname[[:space:]]+//; s/[[:space:]]*counter.*//' | grep -oE '"[^"]+"' | tr -d '"' | sort -u | tr '\n' ' ' | sed 's/ *$//')
-				fi
-				if [ "$cur_oif" != "$wan_norm" ] || [ "$rule_count" -gt 1 ]; then
-					handles=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | awk '{print $NF}')
-					delete_nftablesRules "$handles" "$chain"
-					nft "insert rule inet fw4 $chain $chain_oif_param counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
-					logger -t timecontrol "set rule position to first (chain: $chain)"
-				fi
-				;;
-			mangle_prerouting)
-				if [ "$TIMECONTROL_STRONG" -ne 1 ]; then
-					rule_handles=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | awk '{print $NF}')
-					delete_nftablesRules "$rule_handles" "$chain"
-					logger -t timecontrol "strong control --> disabled"
-				fi
-				;;
-			*) ;;
-			esac
-		fi
-	done
+        first_line=$(nft_first_rule_line "$chain")
+        rule_count=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep -c "$jumpChain")
+
+        if [ "$chain" = "mangle_prerouting" ]; then
+            if [ "$TIMECONTROL_STRONG" -ne 1 ]; then
+                if [ "$rule_count" -gt 0 ]; then
+                    rule_handles=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | awk '{print $NF}')
+                    delete_nftablesRules "$rule_handles" "$chain"
+                    log_tc debug "strong control --> disabled"
+                fi
+                continue
+            fi
+
+            # strong='1' 时仅在首条非时间控跳转规则、规则数异常或缺少目标规则时重建
+            local need_reinsert=0
+            if [ "$rule_count" -eq 0 ] || ! echo "$first_line" | grep -q "$jumpChain"; then
+                need_reinsert=1
+            fi
+            if [ "$need_reinsert" -eq 1 ]; then
+                handles=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | awk '{print $NF}')
+                delete_nftablesRules "$handles" "$chain"
+                [ -n "$ip4_set" ] && nft "insert rule inet fw4 $chain ${ip4_set}counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
+                [ -n "$ip6_set" ] && nft "insert rule inet fw4 $chain ${ip6_set}counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
+                log_tc debug "set rule position to first (chain: $chain)"
+                log_tc debug "strong control --> enabled"
+            fi
+            continue
+        fi
+
+        # forward / dstnat：仅在未置顶、重复规则或 oifname 不匹配时才删除并重插
+        if [ "$rule_count" -eq 0 ] || ! echo "$first_line" | grep -q "$jumpChain"; then
+            handles=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | awk '{print $NF}')
+            delete_nftablesRules "$handles" "$chain"
+            if [ "$chain" = "forward" ]; then
+                nft "insert rule inet fw4 $chain ${oifname_param}counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
+            else
+                nft "insert rule inet fw4 $chain counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
+            fi
+            log_tc debug "set rule position to first (chain: $chain)"
+            continue
+        fi
+
+        if [ "$chain" = "forward" ]; then
+            cur_rule=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | head -n1)
+            cur_oif=""
+            if echo "$cur_rule" | grep -q 'oifname'; then
+                cur_oif=$(echo "$cur_rule" | sed -E 's/.*oifname[[:space:]]+//; s/[[:space:]]*counter.*//' | grep -oE '"[^"]+"' | tr -d '"' | sort -u | tr '\n' ' ')
+                cur_oif=$(trim_ws "$cur_oif")
+            fi
+            if [ "$cur_oif" != "$wan_norm" ] || [ "$rule_count" -gt 1 ]; then
+                handles=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | awk '{print $NF}')
+                delete_nftablesRules "$handles" "$chain"
+                nft "insert rule inet fw4 $chain ${oifname_param}counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
+                log_tc debug "set rule position to first (chain: $chain)"
+            fi
+        elif [ "$rule_count" -gt 1 ]; then
+            handles=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | awk '{print $NF}')
+            delete_nftablesRules "$handles" "$chain"
+            nft "insert rule inet fw4 $chain counter jump $jumpChain comment \"!fw4: Time control\"" 2>/dev/null
+            log_tc debug "set rule position to first (chain: $chain)"
+        fi
+    done
 }
 
 delete_nftablesRules() {
-    local rule_handles=$1
-    local chain=$2
+    local rule_handles="$1"
+    local chain="$2"
+    local handle
     for handle in $rule_handles; do
-        nft delete rule inet fw4 $chain handle $handle >/dev/null 2>&1
+        nft delete rule inet fw4 "$chain" handle "$handle" >/dev/null 2>&1
     done
 }
 
 set_iptablesChains() {
-    local jumpChain
+    local table chain jumpChain ipt
     for table in filter nat; do
-        case $table in
-            filter)
-                jumpChain="timecontrol_forward"
-            ;;
-            nat)
-                jumpChain="timecontrol_dstnat"
-            ;;
-            *) ;;
+        case "$table" in
+            filter) chain="timecontrol_forward" ;;
+            nat) chain="timecontrol_dstnat" ;;
+            *) continue ;;
         esac
         for ipt in iptables ip6tables; do
-            case $ipt in
-                ip6tables)
-                    if [ -z "$FW3_IP6" ]; then
-                        continue
-                    fi
-                ;;
-                *) ;;
-            esac
-            
-            if $ipt -w 1 -t $table -L $jumpChain >/dev/null 2>&1; then
-                $ipt -w 1 -t $table -F $jumpChain
+            [ "$ipt" = "ip6tables" ] && [ -z "$FW3_IP6" ] && continue
+            if $ipt -w 1 -t "$table" -L "$chain" >/dev/null 2>&1; then
+                $ipt -w 1 -t "$table" -F "$chain"
             else
-                $ipt -w 1 -t $table -N $jumpChain
-                $ipt -w 1 -t $table -F $jumpChain
+                $ipt -w 1 -t "$table" -N "$chain"
+                $ipt -w 1 -t "$table" -F "$chain"
             fi
         done
     done
 }
 
 set_iptablesRules() {
-    local chain jumpChain
+    local table chain jumpChain ipt first_rule
     for table in filter nat; do
-        case $table in
+        case "$table" in
             filter)
                 chain="FORWARD"
                 jumpChain="timecontrol_forward"
-            ;;
+                ;;
             nat)
                 chain="PREROUTING"
                 jumpChain="timecontrol_dstnat"
-            ;;
-            *) ;;
+                ;;
+            *) continue ;;
         esac
         for ipt in iptables ip6tables; do
-            case $ipt in
-                ip6tables)
-                    if [ -z "$FW3_IP6" ]; then
-                        continue
-                    fi
-                ;;
-                *) ;;
-            esac
-            
-            first_rule=$($ipt -w 1 -t $table -S $chain | sed -n '2p')
-            echo "$first_rule" | grep -q $jumpChain
-            if [ $? -ne 0 ]; then
-                while $ipt -w 1 -t $table -C $chain -j $jumpChain 2>/dev/null; do
-                    $ipt -w 1 -t $table -D $chain -j $jumpChain 2>/dev/null
+            [ "$ipt" = "ip6tables" ] && [ -z "$FW3_IP6" ] && continue
+            first_rule=$($ipt -w 1 -t "$table" -S "$chain" 2>/dev/null | sed -n '2p')
+            if ! echo "$first_rule" | grep -q "$jumpChain"; then
+                while $ipt -w 1 -t "$table" -C "$chain" -j "$jumpChain" 2>/dev/null; do
+                    $ipt -w 1 -t "$table" -D "$chain" -j "$jumpChain" 2>/dev/null
                 done
-                $ipt -w 1 -t $table -I $chain -j $jumpChain 2>/dev/null
-                logger -t timecontrol "set rule position to first (cmd: $ipt, table: $table, chain: $chain)"
+                $ipt -w 1 -t "$table" -I "$chain" -j "$jumpChain" 2>/dev/null
+                log_tc debug "set rule position to first (cmd: $ipt, table: $table, chain: $chain)"
             fi
         done
     done
 }
 
 update_ruleTemporaryDuration() {
-    local enable=$(config_n_get "$CONF" "$1" "enable" 0)
-    local temporaryDuration=$(config_n_get "$CONF" "$1" "temporaryDuration" 0)
-    
-    if [ $temporaryDuration -le 0 ]; then
-        return
-    fi
-    
-    temporaryDuration=$(expr $temporaryDuration - 1)
-    
-    if [ $temporaryDuration -eq 0 ]; then
+    local sec="$1"
+    local enable temporaryDuration
+    enable=$(config_n_get "$CONF" "$sec" "enable" 0)
+    temporaryDuration=$(config_n_get "$CONF" "$sec" "temporaryDuration" 0)
+
+    [ "$temporaryDuration" -le 0 ] && return 0
+
+    temporaryDuration=$((temporaryDuration - 1))
+    if [ "$temporaryDuration" -eq 0 ]; then
         IsUpdate=1
-        uci -q delete timecontrol.$1.temporaryDuration
+        uci -q delete "${CONF}.${sec}.temporaryDuration"
     else
-        uci -q set timecontrol.$1.temporaryDuration=$temporaryDuration
+        uci -q set "${CONF}.${sec}.temporaryDuration=${temporaryDuration}"
     fi
-    uci -q commit timecontrol
-    
-    logger -t timecontrol "updated rule's temporary duration to $temporaryDuration (ID: $1)"
+    uci -q commit "$CONF"
+    log_tc debug "updated rule's temporary duration to $temporaryDuration (ID: $sec)"
 }
 
 update_temporaryDuration() {
     IsUpdate=0
-    
     load_config
     config_foreach update_ruleTemporaryDuration rule
-    
-    if [ $IsUpdate -eq 1 ]; then
+
+    if [ "$IsUpdate" -eq 1 ]; then
         Initialize flush
     fi
 }
@@ -549,31 +606,31 @@ check_firstRule() {
 
 reset_sleep_time() {
     SLEEPTIME=60
-    logger -t timecontrol "reset sleep time"
+    log_tc debug "reset sleep time"
 }
 
 start() {
     if [ -f "$PIDFILE" ]; then
+        local pid
         pid=$(cat "$PIDFILE" 2>/dev/null)
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
             rm -f "$PIDFILE" >/dev/null 2>&1
-        fi
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$pid" -ne $$ ]; then
-            logger -t timecontrol "already running"
+        elif [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$pid" -ne $$ ]; then
+            log_tc info "already running"
             echo "timecontrol is already running"
             return 0
         fi
     fi
-    
+
     echo $$ >"$PIDFILE"
     trap reset_sleep_time USR1
     trap stop SIGHUP SIGINT SIGQUIT SIGTERM EXIT
-    
+
     Initialize start
     while true; do
-        while [ $SLEEPTIME -gt 0 ]; do
+        while [ "$SLEEPTIME" -gt 0 ]; do
             sleep 3
-            SLEEPTIME=$(expr $SLEEPTIME - 3)
+            SLEEPTIME=$((SLEEPTIME - 3))
         done
         SLEEPTIME=60
         update_temporaryDuration
@@ -582,59 +639,55 @@ start() {
 }
 
 stop() {
-    logger -t timecontrol "stopping"
-    
+    log_tc info "stopping"
+
     if [ -z "$FW4" ]; then
-        local chain jumpChain
+        local table chain jumpChain ipt
         for table in filter nat; do
-            case $table in
+            case "$table" in
                 filter)
                     chain="FORWARD"
                     jumpChain="timecontrol_forward"
-                ;;
+                    ;;
                 nat)
                     chain="PREROUTING"
                     jumpChain="timecontrol_dstnat"
-                ;;
-                *) ;;
+                    ;;
+                *) continue ;;
             esac
             for ipt in iptables ip6tables; do
-                while $ipt -w 1 -t $table -C $chain -j $jumpChain 2>/dev/null; do
-                    $ipt -w 1 -t $table -D $chain -j $jumpChain 2>/dev/null
+                [ "$ipt" = "ip6tables" ] && [ -z "$FW3_IP6" ] && continue
+                while $ipt -w 1 -t "$table" -C "$chain" -j "$jumpChain" 2>/dev/null; do
+                    $ipt -w 1 -t "$table" -D "$chain" -j "$jumpChain" 2>/dev/null
                 done
             done
-            iptables_w -t $table -F $jumpChain
-            iptables_w -t $table -X $jumpChain
+            iptables_w -t "$table" -F "$jumpChain"
+            iptables_w -t "$table" -X "$jumpChain"
         done
         cleanup_ipset
     else
+        local chain jumpChain rule_handles
         for chain in forward dstnat mangle_prerouting; do
-            local jumpChain
-            case $chain in
-                dstnat)
-                    jumpChain="timecontrol_dstnat"
-                ;;
-                *)
-                    jumpChain="timecontrol_forward"
-                ;;
+            case "$chain" in
+                dstnat) jumpChain="timecontrol_dstnat" ;;
+                *) jumpChain="timecontrol_forward" ;;
             esac
-            
-            rule_handles=$(nft -a list chain inet fw4 $chain | grep "$jumpChain" | awk '{print $NF}')
+            nft list chain inet fw4 "$chain" >/dev/null 2>&1 || continue
+            rule_handles=$(nft -a list chain inet fw4 "$chain" 2>/dev/null | grep "$jumpChain" | awk '{print $NF}')
             delete_nftablesRules "$rule_handles" "$chain"
         done
         nft delete chain inet fw4 timecontrol_forward >/dev/null 2>&1
         nft delete chain inet fw4 timecontrol_dstnat >/dev/null 2>&1
     fi
-    logger -t timecontrol "stopped"
-    
-    if [ "$(service timecontrol status)" != "running" ]; then
-        if [ -f "$PIDFILE" ]; then
-            rm -f "$PIDFILE" >/dev/null 2>&1
-        fi
+
+    log_tc info "stopped"
+
+    if [ "$(service timecontrol status 2>/dev/null)" != "running" ]; then
+        rm -f "$PIDFILE" >/dev/null 2>&1
     fi
+
     trap - SIGHUP SIGINT SIGQUIT SIGTERM EXIT USR1
-    logger -t timecontrol "cleanup done"
-    
+    log_tc info "cleanup done"
     exit 0
 }
 
@@ -650,7 +703,7 @@ case "$1" in
         else
             stop
         fi
-    ;;
+        ;;
     flush)
         if [ -f "$PIDFILE" ]; then
             pid=$(cat "$PIDFILE" 2>/dev/null)
@@ -659,8 +712,14 @@ case "$1" in
             fi
         fi
         Initialize flush
-    ;;
+        ;;
+    reload)
+        Initialize flush
+        ;;
+    status)
+        service timecontrol status 2>/dev/null || exit 1
+        ;;
     *)
         start
-    ;;
+        ;;
 esac
